@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.json">
+<title>Buddy</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:sans-serif;color:#8ef}
+canvas{display:block;width:100vw;height:100vh}
+#cap{position:fixed;left:0;right:0;bottom:56px;text-align:center;font-size:18px;padding:0 14px;min-height:44px}
+#bar{position:fixed;left:8px;right:8px;bottom:8px;display:flex;gap:6px;opacity:.55}
+#bar input{flex:1;background:#021;border:1px solid #356;color:#bff;border-radius:8px;padding:8px;font-size:16px}
+#bar button,#lang,#gear{background:none;border:1px solid #356;color:#8ef;border-radius:10px;padding:8px 12px;font-size:15px}
+#lang{position:fixed;top:8px;left:8px;opacity:.6}
+#gear{position:fixed;top:8px;right:8px;opacity:.6;font-size:20px;border:0}
+#wake{position:fixed;inset:0;background:#000;display:flex;align-items:center;justify-content:center;font-size:26px;z-index:5;text-align:center;padding:20px}
+#set{position:fixed;inset:0;background:#001018;z-index:9;display:none;padding:16px;overflow:auto;color:#cff}
+#set label{display:block;margin:12px 0 4px;font-size:14px}
+#set input[type=text],#set input[type=password],#set input[type=number],#set select{width:100%;box-sizing:border-box;padding:10px;font-size:16px;background:#021;color:#cff;border:1px solid #356;border-radius:8px}
+#set button{margin-top:16px;padding:12px 20px;font-size:17px;background:#35e0ff;border:0;border-radius:10px}
+</style></head><body>
+<canvas id="c"></canvas>
+<button id="lang">Hinglish</button><button id="gear">&#9881;</button>
+<div id="cap"></div>
+<div id="bar"><input id="txt" placeholder="Type here if you can't talk..."><button id="send">Send</button></div>
+<div id="wake">Tap anywhere to wake me up</div>
+<div id="set">
+<h2>Settings</h2>
+<label>Companion name</label><input type="text" id="s_name">
+<label>Your name</label><input type="text" id="s_user">
+<label>Gemini API key (stays only on this phone)</label><input type="password" id="s_key">
+<label>Gemini model name</label><input type="text" id="s_model">
+<label>Personality</label><select id="s_pers"></select>
+<label>Custom personality (optional, overrides the one above)</label><input type="text" id="s_custom" placeholder="e.g. a pirate who loves cricket">
+<label>Language</label><select id="s_lang"><option value="hinglish">Hinglish (mixed)</option><option value="hi">Hindi</option><option value="en">English</option></select>
+<label>Starts a chat by itself every ~N minutes</label><input type="number" id="s_idle" min="1" max="120">
+<label><input type="checkbox" id="s_always"> Always listening (otherwise tap the face to talk)</label>
+<label><input type="checkbox" id="s_wake"> Only answer when I say its name</label>
+<button id="s_save">Save</button>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const cfg=Object.assign({name:'Buddy',user:'',key:'',model:'gemini-flash-latest',pers:'friendly',custom:'',lang:'hinglish',idle:8,always:true,wake:false},JSON.parse(localStorage.getItem('buddy')||'{}'));
+const save=()=>localStorage.setItem('buddy',JSON.stringify(cfg));
+
+/* ---------- personalities ---------- */
+const P={
+friendly:"warm, cheerful and encouraging",
+sarcastic:"dry, sarcastic and witty, but never mean",
+nerdy:"an excited nerd who loves science and fun facts",
+desi:"a fun desi best friend who speaks Hinglish with words like yaar, bhai, arre",
+calm:"calm, wise and gentle, like a kind mentor",
+dramatic:"over-the-top dramatic, like a movie narrator",
+funny:"a stand-up comedian who always finds the joke"};
+const KW={friendly:/friendly|दोस्ताना|फ्रेंडली/,sarcastic:/sarcas|सार्क/,nerdy:/nerd|geek|नर्ड/,desi:/desi|देसी/,calm:/calm|shant|शांत/,dramatic:/dramat|ड्रामे/,funny:/funny|comed|mazaak|मज़ाकिया|मजाकिया/};
+for(const k in P){const o=document.createElement('option');o.value=k;o.textContent=k;$('s_pers').appendChild(o)}
+
+/* ---------- face ---------- */
+const cv=$('c'),ctx=cv.getContext('2d');
+function resize(){cv.width=innerWidth;cv.height=innerHeight}
+addEventListener('resize',resize);resize();
+let mood='happy',talking=false,blinkT=0,nextBlink=2000,nextLook=0,lookX=0,lookY=0,tx=0,ty=0,last=0;
+const MOODS={happy:{sx:1,sy:1,l:0,r:0},sleepy:{sx:1,sy:.9,l:.55,r:.55},surprised:{sx:.85,sy:1.25,l:0,r:0},smirk:{sx:1,sy:1,l:.1,r:.45},listening:{sx:1.05,sy:1.1,l:0,r:0},thinking:{sx:1,sy:1,l:.25,r:.25}};
+const setMood=m=>{mood=m};
+function eye(x,y,rx,ry,lid,cheek){
+ ctx.fillStyle='#35e0ff';ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,7);ctx.fill();
+ ctx.fillStyle='#000';
+ if(lid>0)ctx.fillRect(x-rx-4,y-ry-4,rx*2+8,ry*2*lid+4);
+ if(cheek){ctx.beginPath();ctx.ellipse(x,y+ry*1.15,rx*1.3,ry*.4,0,0,7);ctx.fill()}
+}
+function mouth(w,h,now){
+ const x=w/2,y=h*.72,mw=w*.14;
+ ctx.strokeStyle=ctx.fillStyle='#35e0ff';ctx.lineWidth=Math.max(6,w*.01);ctx.lineCap='round';
+ ctx.beginPath();
+ if(talking){const o=(.25+.75*Math.abs(Math.sin(now/95)*Math.sin(now/230+1)))*h*.09;ctx.ellipse(x,y,mw*.7,Math.max(o,4),0,0,7);ctx.fill();return}
+ if(mood==='surprised')ctx.ellipse(x,y,mw*.25,mw*.3,0,0,7);
+ else if(mood==='sleepy'||mood==='thinking'){ctx.moveTo(x-mw*.4,y);ctx.lineTo(x+mw*.4,y)}
+ else if(mood==='smirk'){ctx.moveTo(x-mw*.8,y+h*.01);ctx.quadraticCurveTo(x+mw*.2,y+h*.04,x+mw*.9,y-h*.03)}
+ else ctx.arc(x,y-mw*.5,mw,.15*Math.PI,.85*Math.PI);
+ ctx.stroke();
+}
+function frame(now){
+ requestAnimationFrame(frame);
+ if(now-last<33)return;
+ const dt=Math.min(now-last,100);last=now;
+ const w=cv.width,h=cv.height;
+ ctx.fillStyle='#000';ctx.fillRect(0,0,w,h);
+ nextBlink-=dt;if(nextBlink<0){blinkT=1;nextBlink=1800+Math.random()*3500}
+ let bl=0;if(blinkT>0){blinkT-=dt/200;bl=Math.sin(Math.max(blinkT,0)*Math.PI)}
+ nextLook-=dt;if(nextLook<0){tx=(Math.random()-.5)*2;ty=(Math.random()-.5)*1.2;nextLook=1200+Math.random()*2500}
+ let gx=tx,gy=ty;
+ if(mood==='thinking'){gx=.8;gy=-.9}else if(mood==='listening'){gx=0;gy=-.2}else if(mood==='sleepy'){gx=0;gy=.5}
+ lookX+=(gx-lookX)*Math.min(1,dt/150);lookY+=(gy-lookY)*Math.min(1,dt/150);
+ const M=MOODS[mood]||MOODS.happy;
+ const rx=w*.12*M.sx,ry=Math.min(w*.17,h*.2)*M.sy,cy=h*.38;
+ const ox=lookX*rx*.45,oy=lookY*ry*.3;
+ const lidL=1-(1-M.l)*(1-bl),lidR=1-(1-M.r)*(1-bl);
+ eye(w*.3+ox,cy+oy,rx,ry,lidL,mood==='happy');
+ eye(w*.7+ox,cy+oy,rx,ry,lidR,mood==='happy');
+ mouth(w,h,now);
+}
+requestAnimationFrame(frame);
+
+/* ---------- speech out ---------- */
+let gen=0;
+function speak(p){
+ return new Promise(res=>{
+  let done=false;const fin=()=>{if(!done){done=true;talking=false;res()}};
+  const u=new SpeechSynthesisUtterance(p);
+  const hi=/[\u0900-\u097F]/.test(p);
+  u.lang=hi?'hi-IN':'en-IN';
+  const vs=speechSynthesis.getVoices();
+  const v=vs.find(v=>v.lang.replace('_','-')===u.lang)||vs.find(v=>v.lang.toLowerCase().startsWith(hi?'hi':'en'));
+  if(v)u.voice=v;
+  u.rate=1;u.pitch=1.1;
+  u.onstart=()=>{talking=true};
+  u.onend=fin;u.onerror=fin;
+  speechSynthesis.speak(u);
+  setTimeout(fin,Math.max(3000,p.length*130)+4000);
+ });
+}
+async function say(text,m){
+ if(!text)return;
+ const g=++gen;show(text);setMood(m||'happy');
+ const parts=text.match(/[^.!?\u0964\n]+[.!?\u0964]*/g)||[text];
+ for(const p of parts){if(g!==gen)break;if(!p.trim())continue;await speak(p.trim())}
+ talking=false;if(g===gen)setMood('happy');
+}
+const show=s=>{$('cap').textContent=s};
+
+/* ---------- speech in ---------- */
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+let rec=null,busy=false,awake=false,settingsOpen=false,denied=false,lastAct=Date.now(),lastChat=Date.now(),idleLimit=cfg.idle*60000;
+function stopRec(){try{if(rec){rec.onend=null;rec.onresult=null;rec.abort()}}catch(e){}rec=null}
+function startRec(force){
+ if(!SR){show('This browser has no voice input. Use Chrome.');return}
+ if(busy||settingsOpen||denied||!awake)return;
+ if(!force&&!cfg.always)return;
+ stopRec();
+ const r=new SR();rec=r;
+ r.lang=cfg.lang==='hi'?'hi-IN':'en-IN';
+ r.continuous=false;r.interimResults=false;
+ r.onspeechstart=()=>{if(!busy)setMood('listening')};
+ r.onresult=e=>{
+  const t=e.results[0][0].transcript.trim();
+  if(!t)return;
+  if(cfg.wake&&!t.toLowerCase().includes(cfg.name.toLowerCase())&&Date.now()-lastAct>30000){return}
+  handle(t.replace(new RegExp(cfg.name,'ig'),'').trim()||t);
+ };
+ r.onerror=e=>{
+  if(e.error==='not-allowed'||e.error==='service-not-allowed'){denied=true;show('Microphone blocked. In Chrome tap the lock icon, then allow Microphone, then reload.')}
+  else if(e.error==='network'){show('Voice needs internet. You can type below.');r.onend=null;setTimeout(()=>startRec(),6000)}
+ };
+ r.onend=()=>{if(mood==='listening'&&!busy)setMood('happy');if(cfg.always&&!busy)setTimeout(()=>startRec(),500)};
+ try{r.start()}catch(e){}
+}
+
+/* ---------- local brain ---------- */
+const J={en:["Why did the phone go to school? To get smarter!","I told my Wi-Fi we needed to talk. Now we have a connection.","Why don't robots panic? They have nerves of steel.","Why was the computer cold? It left its Windows open.","What do you call a sleeping robot? A snore-bot.","I would tell you a UDP joke, but you might not get it."],
+hi:["पप्पू ने फ़ोन को चार्जर से क्यों जोड़ा? क्योंकि उसे भी खाना खाना था!","डॉक्टर बोले, रोज़ सुबह टहला करो। मरीज़ बोला, पर डॉक्टर साहब, मेरा वाई-फ़ाई तो घर में ही चलता है!","बैटरी ने फ़ोन से कहा, तुम मुझे बहुत खींचते हो। फ़ोन बोला, क्योंकि तुम ही तो मेरी जान हो!","टीचर ने पूछा, सबसे तेज़ चीज़ क्या है? बच्चा बोला, मेरे फ़ोन की बैटरी का ख़त्म होना!","रोबोट को नींद क्यों नहीं आती? क्योंकि उसे हर वक़्त अपडेट आते रहते हैं!"]};
+const CH={en:["Psst... are you still there? It is getting boring in here.","Fun fact: octopuses have three hearts. Pretty dramatic, right?","I was wondering, do phones dream of electric sheep?","Want to hear a joke? Just say, tell me a joke!","Hey, did you drink some water recently? Just checking on you."],
+hi:["अरे, आप अभी भी हैं क्या? मुझे बोरियत हो रही है।","मज़ेदार बात: ऑक्टोपस के तीन दिल होते हैं। कमाल है ना?","क्या आपने हाल में पानी पिया? मैं बस पूछ रहा था।","चुटकुला सुनना है? बस बोलिए, चुटकुला सुनाओ!"]};
+const pick=a=>a[Math.floor(Math.random()*a.length)];
+const isHi=s=>/[\u0900-\u097F]/.test(s)||cfg.lang==='hi'||/\b(kitne|baje|aaj|mera|naam|bolo|chutkula|samay|tarikh|mazak|hasao|kya|kaun|tum|aap|nahi|haan)\b/i.test(s);
+function setLang(l){cfg.lang=l;save();$('lang').textContent={hinglish:'Hinglish',hi:'हिंदी',en:'English'}[l]}
+function local(raw){
+ const t=raw.toLowerCase().trim(),hi=isHi(raw),T=(e,h)=>hi?h:e;let m;
+ if(/\b(be|become|mode|ban|bano)\b|बन|मोड/.test(t))for(const k in KW)if(KW[k].test(t)){cfg.pers=k;cfg.custom='';save();return{text:T(`Okay, ${k} mode on!`,`ठीक है, अब ${k} मोड चालू!`),mood:'smirk'}}
+ if(/(hindi|हिंदी|हिन्दी)/.test(t)&&/(speak|talk|bol|बोल|switch|mode)/.test(t)){setLang('hi');return{text:'ठीक है, अब मैं हिंदी में बोलूँगा।',mood:'happy'}}
+ if(/(english|अंग्रेज)/.test(t)&&/(speak|talk|bol|बोल|switch|mode)/.test(t)){setLang('en');return{text:'Okay, I will speak English now.',mood:'happy'}}
+ if(/hinglish/.test(t)&&/(speak|talk|bol|switch|mode)/.test(t)){setLang('hinglish');return{text:'Done. Hinglish mode on, yaar!',mood:'happy'}}
+ if(/what('?s| is) the time|what time is it|tell me the time|current time|kitne baje|samay kya|time kya|टाइम क्या|समय क्या|कितने बजे|कितना बजा/.test(t)){
+  const s=new Date().toLocaleTimeString(hi?'hi-IN':'en-IN',{hour:'numeric',minute:'2-digit'});
+  return{text:T(`It is ${s}.`,`अभी ${s} हुए हैं।`),mood:'happy'}}
+ if(/today'?s date|what('?s| is) the date|what day is it|which day|tarikh|तारीख|कौन सा दिन|kaun sa din/.test(t)){
+  const s=new Date().toLocaleDateString(hi?'hi-IN':'en-IN',{weekday:'long',day:'numeric',month:'long',year:'numeric'});
+  return{text:T(`Today is ${s}.`,`आज ${s} है।`),mood:'happy'}}
+ if((m=t.match(/(\d+)\s*(second|sec|सेकंड|सेकण्ड|minute|min|मिनट)/))&&/timer|alarm|remind|टाइमर|अलार्म|याद/.test(t)){
+  const n=+m[1],sec=/^(s|से)/.test(m[2]);
+  setTimeout(()=>announce(T("Time is up! Your timer is done.","समय पूरा हुआ! आपका टाइमर खत्म हो गया।"),'surprised'),n*(sec?1000:60000));
+  return{text:T(`Timer set for ${n} ${sec?'seconds':'minutes'}.`,`${n} ${sec?'सेकंड':'मिनट'} का टाइमर लगा दिया।`),mood:'happy'}}
+ if(/joke|chutkul|mazak|hasao|हंसाओ|चुटकुला|जोक/.test(t))return{text:pick(hi?J.hi:J.en),mood:'happy'};
+ if((m=t.match(/my name is ([a-z]+)|i am called ([a-z]+)|mera naam ([a-z]+) hai/))||(m=raw.match(/मेरा नाम (\S+) है/))){
+  const n=(m[1]||m[2]||m[3]||m[4]);cfg.user=n.charAt(0).toUpperCase()+n.slice(1);save();
+  return{text:T(`Nice to meet you, ${cfg.user}! I will remember that.`,`आपसे मिलकर अच्छा लगा, ${cfg.user}! मैं याद रखूँगा।`),mood:'happy'}}
+ if(/who are you|your name|tum kaun|aap kaun|तुम कौन|आप कौन|तुम्हारा नाम|आपका नाम/.test(t))return{text:T(`I am ${cfg.name}, your AI companion living inside this old phone.`,`मैं ${cfg.name} हूँ, इस पुराने फ़ोन में रहने वाला आपका AI दोस्त।`),mood:'happy'};
+ if(/^(hi|hello|hey|hii|namaste|namaskar)\b|^(नमस्ते|नमस्कार|हैलो|हेलो|हाय)/.test(t))return{text:greetText(hi),mood:'happy'};
+ if(/^(stop|quiet|shut up|chup|ruko)\b|^(चुप|रुको)/.test(t))return{text:T('Okay, going quiet.','ठीक है, चुप हो गया।'),mood:'sleepy'};
+ return null;
+}
+function greetText(hi){
+ const h=new Date().getHours(),u=cfg.user?(' '+cfg.user):'';
+ if(hi)return(h<12?'सुप्रभात':h<17?'नमस्ते':'शुभ संध्या')+u+'! बताइए, क्या हाल है?';
+ return(h<12?'Good morning':h<17?'Hello':'Good evening')+u+'! How are you doing?';
+}
+
+/* ---------- cloud brain ---------- */
+const hist=[];
+function sysPrompt(){
+ return `You are ${cfg.name}, an AI companion living inside an old phone and shown as an animated robot face. Personality: ${cfg.custom||P[cfg.pers]}. The user's name: ${cfg.user||'unknown'}. Current time: ${new Date().toLocaleString('en-IN')}. Rules: answer in 1 to 3 short spoken sentences. No markdown, no emojis, no lists. Reply in the user's language: if they speak Hindi, answer in Hindi written in Devanagari script; if English, answer in English; if Hinglish, mix naturally in Latin script. Be funny when it fits.`;
+}
+async function cloud(txt){
+ if(!cfg.key)return{text:'I need an API key for my cloud brain. Tap the gear icon at the top right to add it.',mood:'smirk'};
+ if(!navigator.onLine)return{text:isHi(txt)?'अभी मेरा इंटरनेट दिमाग़ नहीं चल रहा। मैं समय, तारीख़, चुटकुले और टाइमर में मदद कर सकता हूँ।':"I can't reach my cloud brain right now. But I can tell the time, the date, jokes and set timers.",mood:'smirk'};
+ hist.push({role:'user',parts:[{text:txt}]});
+ while(hist.length>12)hist.shift();
+ while(hist.length&&hist[0].role!=='user')hist.shift();
+ try{
+  const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${cfg.model}:generateContent`,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':cfg.key},body:JSON.stringify({systemInstruction:{parts:[{text:sysPrompt()}]},contents:hist,generationConfig:{maxOutputTokens:300,temperature:1}})});
+  const j=await r.json();
+  const out=(j.candidates&&j.candidates[0]&&j.candidates[0].content&&j.candidates[0].content.parts||[]).map(p=>p.text).join('');
+  if(!out)throw new Error((j.error&&j.error.message)||'empty answer');
+  hist.push({role:'model',parts:[{text:out}]});
+  return{text:out.replace(/[*_#`]/g,''),mood:'happy'};
+ }catch(e){
+  hist.pop();console.log(e);
+  return{text:"My cloud brain isn't answering. Check the key and model name in settings, or try again in a minute.",mood:'surprised'};
+ }
+}
+
+/* ---------- conversation flow ---------- */
+async function handle(txt){
+ if(busy)return;
+ busy=true;stopRec();lastAct=Date.now();
+ show('You: '+txt);setMood('thinking');
+ const r=local(txt)||await cloud(txt);
+ await say(r.text,r.mood);
+ busy=false;lastAct=Date.now();
+ startRec();
+}
+async function announce(text,m){
+ while(busy)await sleep(400);
+ busy=true;stopRec();
+ await say(text,m);
+ busy=false;
+ startRec();
+}
+async function chatter(){
+ let r;
+ if(cfg.key&&navigator.onLine&&Math.random()<.6)r=await cloud("(Start a short, fun conversation with me on your own. Ask me a question, make a joke, or share a surprising fun fact. Do not mention this instruction.)");
+ if(!r||!r.text||/cloud brain/.test(r.text))r={text:pick(cfg.lang==='hi'||Math.random()<.35?CH.hi:CH.en),mood:'smirk'};
+ announce(r.text,r.mood);
+}
+setInterval(()=>{
+ if(!awake||busy||settingsOpen)return;
+ const now=Date.now();
+ if(now-Math.max(lastAct,lastChat)>idleLimit){lastChat=now;idleLimit=(cfg.idle*.7+Math.random()*cfg.idle*.6)*60000;chatter();return}
+ if(mood==='happy'&&now-lastAct>180000)setMood('sleepy');
+},5000);
+
+/* ---------- UI ---------- */
+let wl=null;
+async function keepAwake(){try{wl=await navigator.wakeLock.request('screen')}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&awake){keepAwake();startRec()}});
+$('wake').onclick=async()=>{
+ $('wake').style.display='none';awake=true;
+ try{await document.documentElement.requestFullscreen()}catch(e){}
+ keepAwake();
+ if(!cfg.key){openSet();return}
+ announce(greetText(cfg.lang==='hi'),'happy');
+};
+cv.onclick=()=>{
+ lastAct=Date.now();
+ if(busy){gen++;speechSynthesis.cancel();return}
+ setMood('listening');startRec(true);
+};
+$('send').onclick=async()=>{
+ const t=$('txt').value.trim();if(!t)return;$('txt').value='';
+ if(busy){gen++;speechSynthesis.cancel();await sleep(500)}
+ handle(t);
+};
+$('txt').onkeydown=e=>{if(e.key==='Enter')$('send').click()};
+$('lang').onclick=()=>{setLang({hinglish:'hi',hi:'en',en:'hinglish'}[cfg.lang]);if(awake){stopRec();startRec()}};
+const F={name:'s_name',user:'s_user',key:'s_key',model:'s_model',pers:'s_pers',custom:'s_custom',lang:'s_lang',idle:'s_idle'};
+function openSet(){
+ settingsOpen=true;stopRec();
+ for(const k in F)$(F[k]).value=cfg[k];
+ $('s_always').checked=cfg.always;$('s_wake').checked=cfg.wake;
+ $('set').style.display='block';
+}
+$('gear').onclick=openSet;
+$('s_save').onclick=()=>{
+ for(const k in F)cfg[k]=k==='idle'?(+$(F[k]).value||8):$(F[k]).value.trim();
+ cfg.always=$('s_always').checked;cfg.wake=$('s_wake').checked;
+ if(!cfg.name)cfg.name='Buddy';
+ save();setLang(cfg.lang);idleLimit=cfg.idle*60000;
+ $('set').style.display='none';settingsOpen=false;
+ if(awake)announce(greetText(cfg.lang==='hi'),'happy');
+};
+setLang(cfg.lang);
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+speechSynthesis.onvoiceschanged=()=>{};
+</script></body></html>
